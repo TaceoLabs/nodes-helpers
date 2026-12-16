@@ -452,6 +452,79 @@ async fn http_provider_does_not_retry_non_timeout_custom_error() {
     assert_eq!(server.request_count().load(Ordering::SeqCst), 1);
 }
 
+const SECRET_QUERY: &str = "super-secret-key";
+
+fn assert_error_hides_url(error: &RpcError<TransportErrorKind>, server_url: &Url) {
+    let host_port = format!(
+        "{}:{}",
+        server_url.host_str().expect("test URL has a host"),
+        server_url.port().expect("test URL has a port")
+    );
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(
+            !rendered.contains(SECRET_QUERY),
+            "error leaks the URL query: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&host_port),
+            "error leaks the URL host: {rendered}"
+        );
+    }
+}
+
+fn url_with_secret(server: &HttpRpcServer) -> Url {
+    let mut url = server.url();
+    url.set_query(Some(&format!("key={SECRET_QUERY}")));
+    url
+}
+
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url_on_connection_error() {
+    let server = spawn_http_rpc_server([HttpRpcStep::close_connection("eth_blockNumber")]).await;
+    let provider = build_test_http_provider(
+        vec![url_with_secret(&server)],
+        Duration::from_secs(1),
+        retry_policy_config(1),
+    );
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("closed connection should fail");
+
+    assert_error_hides_url(&error, &server.url());
+    assert!(matches!(
+        &error,
+        RpcError::Transport(kind)
+            if kind
+                .as_custom()
+                .and_then(|error| error.downcast_ref::<reqwest::Error>())
+                .is_some()
+    ));
+}
+
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url_on_timeout() {
+    let server = spawn_http_rpc_server([
+        HttpRpcStep::timeout("eth_blockNumber", Duration::from_secs(1)),
+        HttpRpcStep::timeout("eth_blockNumber", Duration::from_secs(1)),
+    ])
+    .await;
+    let provider = build_test_http_provider(
+        vec![url_with_secret(&server)],
+        Duration::from_millis(50),
+        retry_policy_config(1),
+    );
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("request should time out");
+
+    assert_error_hides_url(&error, &server.url());
+    wait_for_count(server.request_count().as_ref(), 2).await;
+}
+
 #[cfg(feature = "web3-asserter")]
 #[tokio::test]
 async fn with_asserter_uses_mocked_provider() {

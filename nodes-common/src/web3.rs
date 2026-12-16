@@ -64,6 +64,9 @@ pub mod tx_sender;
 ///
 /// This provider should be used for regular RPC calls, transaction
 /// submission, and helpers such as ERC-165 queries.
+///
+/// Transport errors never contain the URL of the endpoint, as it may embed
+/// secrets such as API keys.
 #[derive(Clone)]
 pub struct HttpRpcProvider(DynProvider);
 
@@ -190,6 +193,42 @@ impl RetryPolicyConfig {
 impl Default for RetryPolicyConfig {
     fn default() -> Self {
         Self::with_default_values()
+    }
+}
+
+/// An [`Http`] transport that removes the endpoint URL from its errors.
+///
+/// reqwest attaches the request URL to its errors and alloy boxes them as
+/// [`TransportErrorKind::Custom`]. RPC URLs often embed API keys, so they must
+/// not show up in logs.
+#[derive(Clone)]
+struct UrlStrippedHttp(Http<reqwest::Client>);
+
+impl Service<RequestPacket> for UrlStrippedHttp {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        let response = self.0.call(req);
+        Box::pin(async move { response.await.map_err(strip_url_from_transport_error) })
+    }
+}
+
+/// Removes the request URL from a boxed [`reqwest::Error`], leaves other errors untouched.
+fn strip_url_from_transport_error(error: TransportError) -> TransportError {
+    match error {
+        RpcError::Transport(TransportErrorKind::Custom(boxed)) => {
+            match boxed.downcast::<reqwest::Error>() {
+                Ok(reqwest_error) => TransportErrorKind::custom(reqwest_error.without_url()),
+                Err(boxed) => RpcError::Transport(TransportErrorKind::Custom(boxed)),
+            }
+        }
+        other => other,
     }
 }
 
@@ -402,7 +441,7 @@ impl HttpRpcProviderBuilder {
 
         let transports = http_urls
             .into_iter()
-            .map(|url| Http::with_client(reqwest.clone(), url.0))
+            .map(|url| UrlStrippedHttp(Http::with_client(reqwest.clone(), url.0)))
             .collect::<Vec<_>>();
         let transport = build_transport_stack(transports, &retry_policy_config);
 
