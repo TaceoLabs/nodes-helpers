@@ -10,7 +10,7 @@ repository = "https://github.com/TaceoLabs/nodes-helpers"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-alloy = { version = "2", default-features = false }
+alloy = { version = "2.3", default-features = false }
 ark-serialize = "0.6"
 axum = { version = "0.8", default-features = false }
 axum-test = "20"

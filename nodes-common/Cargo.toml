@@ -48,6 +48,7 @@ reqwest = { workspace = true, features = ["default-tls", "json"], optional = tru
 reserve-port = { workspace = true, optional = true }
 secrecy = { workspace = true, features = ["serde"], optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 sqlx = { workspace = true, features = [
   "postgres",
   "runtime-tokio",
@@ -123,6 +124,7 @@ web3 = [
   "dep:futures",
   "dep:jiff",
   "dep:serde",
+  "dep:serde_json",
   "dep:tower"
 ]
 web3-asserter = ["alloy/providers", "web3"]

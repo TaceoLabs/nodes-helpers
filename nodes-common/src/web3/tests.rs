@@ -25,7 +25,10 @@ use axum::{
     routing::post,
 };
 use http_body::Frame;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::TcpListener,
+};
 
 use crate::{
     Environment,
@@ -450,6 +453,170 @@ async fn http_provider_does_not_retry_non_timeout_custom_error() {
                 .is_some_and(|error| !error.is_timeout())
     ));
     assert_eq!(server.request_count().load(Ordering::SeqCst), 1);
+}
+
+const SECRET_QUERY: &str = "super-secret-key";
+
+fn assert_error_hides_url(error: &RpcError<TransportErrorKind>, server_url: &Url) {
+    let host_port = format!(
+        "{}:{}",
+        server_url.host_str().expect("test URL has a host"),
+        server_url.port().expect("test URL has a port")
+    );
+    for rendered in [error.to_string(), format!("{error:?}")] {
+        assert!(
+            !rendered.contains(SECRET_QUERY),
+            "error leaks the URL query: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&host_port),
+            "error leaks the URL host: {rendered}"
+        );
+    }
+}
+
+fn url_with_secret(server: &HttpRpcServer) -> Url {
+    let mut url = server.url();
+    url.set_query(Some(&format!("key={SECRET_QUERY}")));
+    url
+}
+
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url_on_connection_error() {
+    let server = spawn_http_rpc_server([HttpRpcStep::close_connection("eth_blockNumber")]).await;
+    let provider = build_test_http_provider(
+        vec![url_with_secret(&server)],
+        Duration::from_secs(1),
+        retry_policy_config(1),
+    );
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("closed connection should fail");
+
+    assert_error_hides_url(&error, &server.url());
+    assert!(matches!(
+        &error,
+        RpcError::Transport(kind)
+            if kind
+                .as_custom()
+                .and_then(|error| error.downcast_ref::<reqwest::Error>())
+                .is_some()
+    ));
+}
+
+/// Answers every request with a 503 whose body ends before its announced length.
+async fn spawn_truncated_error_body_server() -> HttpRpcServer {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("listener should bind");
+    let url = Url::parse(&format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .expect("listener should have a local address")
+    ))
+    .expect("listener URL should parse");
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let task = tokio::spawn({
+        let request_count = Arc::clone(&request_count);
+        async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("listener should accept");
+                let read = stream
+                    .read(&mut [0; 4096])
+                    .await
+                    .expect("request should be readable");
+                assert!(read > 0, "client should send a request");
+                request_count.fetch_add(1, Ordering::SeqCst);
+                stream
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 100\r\n\r\n{")
+                    .await
+                    .expect("truncated response should be writable");
+            }
+        }
+    });
+
+    HttpRpcServer {
+        url,
+        request_count,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url_on_error_status_with_truncated_body() {
+    let server = spawn_truncated_error_body_server().await;
+    let provider = build_test_http_provider(
+        vec![url_with_secret(&server)],
+        Duration::from_secs(1),
+        retry_policy_config(1),
+    );
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("truncated body should fail");
+
+    assert_error_hides_url(&error, &server.url());
+    assert!(matches!(
+        &error,
+        RpcError::Transport(TransportErrorKind::HttpError(http_error))
+            if http_error.status == 503
+                && http_error.body.starts_with("<failed to read response body")
+    ));
+    assert_eq!(server.request_count().load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn parse_success_body_truncates_long_invalid_utf8_body() {
+    let body = vec![0xff; super::MAX_LOSSY_BODY_SIZE + 10];
+
+    let error = super::parse_success_body(&body).expect_err("invalid body should fail");
+
+    let RpcError::DeserError { text, .. } = error else {
+        panic!("expected a deserialization error, got {error:?}");
+    };
+    assert!(
+        text.ends_with("... <10 more bytes truncated>"),
+        "unexpected text: {text}"
+    );
+}
+
+#[test]
+fn parse_success_body_reads_error_payload_from_long_body() {
+    let message = "a".repeat(super::MAX_LOSSY_BODY_SIZE);
+    let body = format!(r#"{{"code":429,"message":"{message}"}}"#);
+
+    let error = super::parse_success_body(body.as_bytes()).expect_err("payload is not a response");
+
+    assert!(
+        matches!(&error, RpcError::ErrorResp(payload) if payload.code == 429),
+        "expected an error response, got {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url_on_timeout() {
+    let server = spawn_http_rpc_server([
+        HttpRpcStep::timeout("eth_blockNumber", Duration::from_secs(1)),
+        HttpRpcStep::timeout("eth_blockNumber", Duration::from_secs(1)),
+    ])
+    .await;
+    let provider = build_test_http_provider(
+        vec![url_with_secret(&server)],
+        Duration::from_millis(50),
+        retry_policy_config(1),
+    );
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("request should time out");
+
+    assert_error_hides_url(&error, &server.url());
+    wait_for_count(server.request_count().as_ref(), 2).await;
 }
 
 #[cfg(feature = "web3-asserter")]
