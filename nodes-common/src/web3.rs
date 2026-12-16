@@ -28,7 +28,7 @@ use std::{
 use alloy::providers::mock::Asserter;
 use alloy::{
     network::{Ethereum, EthereumWallet},
-    primitives::ChainId,
+    primitives::{ChainId, bytes::Bytes},
     providers::{
         DynProvider, PendingTransactionBuilder, PendingTransactionError, Provider, ProviderBuilder,
         fillers::{BlobGasFiller, ChainIdFiller, NonceManager, SimpleNonceManager},
@@ -39,10 +39,10 @@ use alloy::{
         types::TransactionReceipt,
     },
     transports::{
-        RpcError, Transport, TransportError, TransportErrorKind, TransportFut,
-        http::{
-            Http,
-            reqwest::{self, IntoUrl, Url},
+        RpcError, Transport, TransportError, TransportErrorKind, TransportFut, TransportResult,
+        http::reqwest::{
+            self, IntoUrl, StatusCode, Url,
+            header::{self, HeaderMap},
         },
         layers::{FallbackLayer, OrRetryPolicyFn, RateLimitRetryPolicy, RetryPolicy},
     },
@@ -65,8 +65,8 @@ pub mod tx_sender;
 /// This provider should be used for regular RPC calls, transaction
 /// submission, and helpers such as ERC-165 queries.
 ///
-/// Transport errors never contain the URL of the endpoint, as it may embed
-/// secrets such as API keys.
+/// Request URLs attached by the HTTP client are removed from transport
+/// errors because they may embed secrets such as API keys.
 #[derive(Clone)]
 pub struct HttpRpcProvider(DynProvider);
 
@@ -196,39 +196,98 @@ impl Default for RetryPolicyConfig {
     }
 }
 
-/// An [`Http`] transport that removes the endpoint URL from its errors.
+/// A reqwest HTTP transport whose errors never contain the request URL.
 ///
-/// reqwest attaches the request URL to its errors and alloy boxes them as
-/// [`TransportErrorKind::Custom`]. RPC URLs often embed API keys, so they must
-/// not show up in logs.
+/// reqwest attaches the request URL to its errors. alloy's `Http` transport
+/// boxes some of them as [`TransportErrorKind::Custom`] and formats others,
+/// such as a failed body read on a non-2xx response, into the body of a
+/// [`TransportErrorKind::HttpError`]. RPC URLs often embed API keys, so they
+/// must not show up in logs.
+///
+/// This mirrors alloy's `Http<reqwest::Client>` transport and backports
+/// <https://github.com/alloy-rs/alloy/pull/4658>, which strips the URL from
+/// reqwest errors before they are formatted. Replace it with alloy's `Http`
+/// once a release contains that fix.
 #[derive(Clone)]
-struct UrlStrippedHttp(Http<reqwest::Client>);
+struct UrlStrippedHttp {
+    client: reqwest::Client,
+    url: Url,
+}
+
+impl UrlStrippedHttp {
+    async fn send(self, request: RequestPacket) -> TransportResult<ResponsePacket> {
+        let response = self
+            .client
+            .post(self.url)
+            .json(&request)
+            .headers(request.headers())
+            .send()
+            .await
+            .map_err(|error| TransportErrorKind::custom(error.without_url()))?;
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = response.bytes().await.map_err(reqwest::Error::without_url);
+        handle_http_response(status, retry_after, body)
+    }
+}
 
 impl Service<RequestPacket> for UrlStrippedHttp {
     type Response = ResponsePacket;
     type Error = TransportError;
     type Future = TransportFut<'static>;
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(cx)
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // reqwest clients are always ready.
+        Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, req: RequestPacket) -> Self::Future {
-        let response = self.0.call(req);
-        Box::pin(async move { response.await.map_err(strip_url_from_transport_error) })
+    fn call(&mut self, request: RequestPacket) -> Self::Future {
+        Box::pin(self.clone().send(request))
     }
 }
 
-/// Removes the request URL from a boxed [`reqwest::Error`], leaves other errors untouched.
-fn strip_url_from_transport_error(error: TransportError) -> TransportError {
-    match error {
-        RpcError::Transport(TransportErrorKind::Custom(boxed)) => {
-            match boxed.downcast::<reqwest::Error>() {
-                Ok(reqwest_error) => TransportErrorKind::custom(reqwest_error.without_url()),
-                Err(boxed) => RpcError::Transport(TransportErrorKind::Custom(boxed)),
-            }
-        }
-        other => other,
+/// Reads the delay-seconds form of a `Retry-After` header.
+fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    headers
+        .get(header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse().ok())
+        .map(Duration::from_secs)
+}
+
+/// Turns an HTTP response into a JSON-RPC response packet, like alloy's `Http` transport.
+fn handle_http_response(
+    status: StatusCode,
+    retry_after: Option<Duration>,
+    body: Result<Bytes, reqwest::Error>,
+) -> TransportResult<ResponsePacket> {
+    match body {
+        Ok(body) if status.is_success() => serde_json::from_slice(&body)
+            .map_err(|error| TransportError::deser_err(error, String::from_utf8_lossy(&body))),
+        Ok(body) => http_error_response(status, &body, retry_after),
+        Err(error) if status.is_success() => Err(TransportErrorKind::custom(error)),
+        // A failed body read on an error response still carries retryable metadata.
+        Err(error) => Err(TransportErrorKind::http_error_with_retry_after(
+            status.as_u16(),
+            format!("<failed to read response body: {error}>"),
+            retry_after,
+        )),
+    }
+}
+
+/// Returns a JSON-RPC error carried by a non-2xx response, or an HTTP error otherwise.
+fn http_error_response(
+    status: StatusCode,
+    body: &[u8],
+    retry_after: Option<Duration>,
+) -> TransportResult<ResponsePacket> {
+    match serde_json::from_slice::<ResponsePacket>(body) {
+        Ok(response) if response.is_error() => Ok(response),
+        _ => Err(TransportErrorKind::http_error_with_retry_after(
+            status.as_u16(),
+            String::from_utf8_lossy(body).into_owned(),
+            retry_after,
+        )),
     }
 }
 
@@ -441,7 +500,10 @@ impl HttpRpcProviderBuilder {
 
         let transports = http_urls
             .into_iter()
-            .map(|url| UrlStrippedHttp(Http::with_client(reqwest.clone(), url.0)))
+            .map(|url| UrlStrippedHttp {
+                client: reqwest.clone(),
+                url: url.0,
+            })
             .collect::<Vec<_>>();
         let transport = build_transport_stack(transports, &retry_policy_config);
 
