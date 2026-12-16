@@ -17,6 +17,7 @@
 //! for it.
 use core::fmt;
 use std::{
+    borrow::Cow,
     future::Future,
     num::NonZeroUsize,
     ops::Deref,
@@ -262,8 +263,7 @@ fn handle_http_response(
     body: Result<Bytes, reqwest::Error>,
 ) -> TransportResult<ResponsePacket> {
     match body {
-        Ok(body) if status.is_success() => serde_json::from_slice(&body)
-            .map_err(|error| TransportError::deser_err(error, String::from_utf8_lossy(&body))),
+        Ok(body) if status.is_success() => parse_success_body(&body),
         Ok(body) => http_error_response(status, &body, retry_after),
         Err(error) if status.is_success() => Err(TransportErrorKind::custom(error)),
         // A failed body read on an error response still carries retryable metadata.
@@ -272,6 +272,44 @@ fn handle_http_response(
             format!("<failed to read response body: {error}>"),
             retry_after,
         )),
+    }
+}
+
+/// Parses the JSON-RPC response packet of a 2xx response, like alloy's `Http` transport.
+fn parse_success_body(body: &[u8]) -> TransportResult<ResponsePacket> {
+    serde_json::from_slice(body).map_err(|error| {
+        // Truncated text does not parse as an error payload, so read one from the body first.
+        if body.len() > MAX_LOSSY_BODY_SIZE
+            && let Ok(payload) = serde_json::from_slice(body)
+        {
+            return TransportError::err_resp(payload);
+        }
+        TransportError::deser_err(error, lossy_text(body))
+    })
+}
+
+/// The maximum number of bytes of a response body that is not valid UTF-8 kept as text.
+const MAX_LOSSY_BODY_SIZE: usize = 4 * 1024;
+
+/// Converts a response body to the text of an error, like alloy's `Http` transport.
+///
+/// Valid UTF-8 is kept whole, as retry policies parse error payloads from the
+/// text. A longer body that is not valid UTF-8 is truncated to
+/// [`MAX_LOSSY_BODY_SIZE`] bytes, as the lossy conversion expands every
+/// invalid byte to a 3-byte U+FFFD.
+fn lossy_text(body: &[u8]) -> Cow<'_, str> {
+    if body.len() <= MAX_LOSSY_BODY_SIZE {
+        return String::from_utf8_lossy(body);
+    }
+    if let Ok(text) = std::str::from_utf8(body) {
+        Cow::Borrowed(text)
+    } else {
+        let (head, rest) = body.split_at(MAX_LOSSY_BODY_SIZE);
+        Cow::Owned(format!(
+            "{}... <{} more bytes truncated>",
+            String::from_utf8_lossy(head),
+            rest.len()
+        ))
     }
 }
 

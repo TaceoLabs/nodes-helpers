@@ -569,6 +569,34 @@ async fn http_provider_errors_do_not_contain_url_on_error_status_with_truncated_
     assert_eq!(server.request_count().load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn parse_success_body_truncates_long_invalid_utf8_body() {
+    let body = vec![0xff; super::MAX_LOSSY_BODY_SIZE + 10];
+
+    let error = super::parse_success_body(&body).expect_err("invalid body should fail");
+
+    let RpcError::DeserError { text, .. } = error else {
+        panic!("expected a deserialization error, got {error:?}");
+    };
+    assert!(
+        text.ends_with("... <10 more bytes truncated>"),
+        "unexpected text: {text}"
+    );
+}
+
+#[test]
+fn parse_success_body_reads_error_payload_from_long_body() {
+    let message = "a".repeat(super::MAX_LOSSY_BODY_SIZE);
+    let body = format!(r#"{{"code":429,"message":"{message}"}}"#);
+
+    let error = super::parse_success_body(body.as_bytes()).expect_err("payload is not a response");
+
+    assert!(
+        matches!(&error, RpcError::ErrorResp(payload) if payload.code == 429),
+        "expected an error response, got {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn http_provider_errors_do_not_contain_url_on_timeout() {
     let server = spawn_http_rpc_server([
