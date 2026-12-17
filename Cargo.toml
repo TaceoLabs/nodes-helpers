@@ -26,7 +26,7 @@ reserve-port = "2"
 secrecy = "0.10"
 serde = { version = "1", default-features = false }
 sqlx = { version = "0.9", default-features = false }
-testcontainers-modules = { version = "0.15", default-features = false }
+testcontainers-modules = { version = "0.16", default-features = false }
 thiserror = "2"
 tokio = { version = "1" }
 tokio-util = "0.7"
