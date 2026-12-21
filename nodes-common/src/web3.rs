@@ -69,7 +69,7 @@ pub struct HttpRpcProvider(DynProvider);
 
 /// Helper struct to redact the URLs when debug printing the config.
 ///
-/// Errors returned by an [`HttpRpcProvider`] have the URL stripped as well.
+/// [`HttpRpcProvider`] strips the request URL from `reqwest` transport errors.
 ///
 /// We don't use secret-string, because we want URL validation during config deserialization to fail early.
 #[derive(Clone, Deserialize)]
