@@ -452,6 +452,22 @@ async fn http_provider_does_not_retry_non_timeout_custom_error() {
     assert_eq!(server.request_count().load(Ordering::SeqCst), 1);
 }
 
+#[tokio::test]
+async fn http_provider_errors_do_not_contain_url() {
+    let server = spawn_http_rpc_server([HttpRpcStep::close_connection("eth_blockNumber")]).await;
+    let mut url = server.url();
+    url.set_query(Some("apikey=super-secret"));
+    let provider =
+        build_test_http_provider(vec![url], Duration::from_secs(1), retry_policy_config(0));
+
+    let error = provider
+        .get_block_number()
+        .await
+        .expect_err("closed connection should fail the request");
+
+    assert!(!format!("{error} {error:?}").contains("super-secret"));
+}
+
 #[cfg(feature = "web3-asserter")]
 #[tokio::test]
 async fn with_asserter_uses_mocked_provider() {

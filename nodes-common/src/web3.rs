@@ -69,6 +69,8 @@ pub struct HttpRpcProvider(DynProvider);
 
 /// Helper struct to redact the URLs when debug printing the config.
 ///
+/// Errors returned by an [`HttpRpcProvider`] have the URL stripped as well.
+///
 /// We don't use secret-string, because we want URL validation during config deserialization to fail early.
 #[derive(Clone, Deserialize)]
 #[serde(transparent)]
@@ -581,12 +583,28 @@ where
         mut self,
         request: RequestPacket,
     ) -> Result<ResponsePacket, RpcError<TransportErrorKind>> {
-        let resp = self.inner.call(request).await?;
+        let resp = self.inner.call(request).await.map_err(strip_url)?;
         if let Some(e) = resp.as_error() {
             Err(TransportError::ErrorResp(e.to_owned()))
         } else {
             Ok(resp)
         }
+    }
+}
+
+/// Strips the request URL from reqwest errors, as RPC URLs usually embed an API key.
+///
+/// Applied below the retry and fallback layers, so neither our logs nor the
+/// errors returned to callers contain the URL.
+fn strip_url(error: TransportError) -> TransportError {
+    match error {
+        RpcError::Transport(TransportErrorKind::Custom(error)) => {
+            match error.downcast::<reqwest::Error>() {
+                Ok(error) => TransportErrorKind::custom(error.without_url()),
+                Err(error) => RpcError::Transport(TransportErrorKind::Custom(error)),
+            }
+        }
+        error => error,
     }
 }
 
